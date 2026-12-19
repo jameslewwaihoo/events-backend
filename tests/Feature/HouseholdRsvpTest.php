@@ -7,6 +7,10 @@ use App\Models\Guest;
 use App\Models\Rsvp;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\Client\Request;
+use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
 use Tests\TestCase;
 
 class HouseholdRsvpTest extends TestCase
@@ -110,6 +114,16 @@ class HouseholdRsvpTest extends TestCase
         $this->assertSame(0, $reply->fresh()->confirmed_seats);
 
         $this->actingAs(User::factory()->create())->get($path)->assertForbidden();
+    }
+
+    public function test_admin_can_copy_the_public_wedding_homepage_as_the_shared_rsvp_link()
+    {
+        config(['services.invitation.web_url' => 'https://whywedo.life']);
+        $admin = User::factory()->create(['role' => 'admin']);
+        $event = $this->event(['slug' => 'james-and-poh-yee', 'user_id' => $admin->id]);
+
+        $this->actingAs($admin)->get("/my-events/{$event->id}/guests")
+            ->assertOk()->assertSee('data-invitation-url="https://whywedo.life/"', false);
     }
 
     public function test_shared_rsvp_accepts_new_guests_and_blocks_repeat_contacts_without_overwriting()
@@ -285,6 +299,213 @@ class HouseholdRsvpTest extends TestCase
         $this->assertTrue($replies['no@example.test']->fresh()->halal_meal);
         $this->put($editor, ['attendance_status' => 'declined', 'halal_meal' => '1'])->assertRedirect();
         $this->assertNull($replies['no@example.test']->fresh()->halal_meal);
+    }
+
+    public function test_an_existing_rsvp_message_survives_an_update_without_remarks()
+    {
+        $event = $this->event(['slug' => 'james-and-poh-yee']);
+        $guest = $this->invite($event, 'Guest', 2);
+        $url = "/api/public/events/{$event->slug}/household-rsvp";
+        $this->putJson($url, [
+            'attendance_status' => 'attending', 'confirmed_seats' => 2, 'remarks' => 'An earlier message.',
+        ], $this->headers($guest))->assertOk();
+
+        $this->reply($event, $guest, 'attending', 1)->assertOk()
+            ->assertJsonPath('reply.remarks', 'An earlier message.');
+    }
+
+    public function test_a_new_rsvp_queues_one_email_receipt_and_the_worker_sends_it()
+    {
+        config(['services.rsvp_resend' => [
+            'api_key' => 'test-api-key', 'from_address' => 'wedding@example.test',
+            'template_id' => 'rsvp-en', 'chinese_template_id' => 'rsvp-zh',
+        ]]);
+        config(['services.invitation.web_url' => 'https://whywedo.life']);
+        $emailsUrl = 'https://api.resend.com/emails';
+        Http::fake([$emailsUrl => Http::response(['id' => 'test-email'])]);
+        $event = $this->event([
+            'slug' => 'james-and-poh-yee', 'venue_name' => 'Garden Hall & Terrace', 'venue_address' => '1 Wedding Lane',
+        ]);
+        $guest = $this->invite($event, 'Guest', 2);
+        $guest->update(['email' => 'household@example.test']);
+        $url = "/api/public/events/{$event->slug}/household-rsvp";
+        $reply = ['name' => 'Shared guest', 'attendance_status' => 'declined'];
+
+        $this->postJson($url, $reply)->assertOk();
+        $this->assertDatabaseCount('jobs', 0);
+
+        $emailReply = $reply + ['contact' => 'guest@example.test', 'receipt_language' => 'zh', 'public_wish' => 'Congratulations!'];
+        $commentToken = $this->postJson($url, $emailReply)->assertOk()->json('public_wish_token');
+        $this->assertNotEmpty($commentToken);
+        $this->getJson("/api/public/events/{$event->slug}/guestbook?comment=$commentToken")
+            ->assertOk()->assertJsonPath('featured.message', 'Congratulations!');
+        $this->postJson($url, $emailReply)->assertStatus(409);
+        $this->reply($event, $guest, 'attending', 2)->assertOk();
+        $this->reply($event, $guest, 'attending', 1)->assertOk();
+        $this->assertDatabaseCount('jobs', 2);
+        $this->assertStringNotContainsString('guest@example.test', DB::table('jobs')->first()->payload);
+
+        Http::assertNothingSent();
+        $this->workReceiptQueue();
+        $this->assertDatabaseCount('jobs', 0);
+
+        Http::assertSentCount(2);
+        $replyId = $event->rsvps()->where('email', 'guest@example.test')->value('id');
+        Http::assertSent(fn (Request $request) => $request->url() === $emailsUrl
+            && $request['from'] === 'James & Poh Yee <wedding@example.test>'
+            && $request['to'] === ['guest@example.test']
+            && str_contains($request['text'], "https://whywedo.life/e/james-and-poh-yee/guestbook?comment=$commentToken")
+            && str_contains($request['html'], 'href="https://whywedo.life/e/james-and-poh-yee/guestbook?comment='.$commentToken.'"')
+            && $request['subject'] === '谢谢你回复我们的婚礼邀请'
+            && str_contains($request['text'], '无法出席')
+            && !str_contains($request['text'], 'Garden Hall')
+            && $request->hasHeader('Idempotency-Key', 'wedding-rsvp/'.$replyId));
+        Http::assertSent(fn (Request $request) => $request['to'] === ['household@example.test']
+            && $request['subject'] === 'Your wedding RSVP is confirmed'
+            && str_contains($request['text'], 'Saturday, 25 September 2027')
+            && str_contains($request['text'], 'Garden Hall & Terrace, 1 Wedding Lane')
+            && str_contains($request['html'], 'Garden Hall &amp; Terrace, 1 Wedding Lane')
+            && !str_contains($request['text'], 'guestbook?comment='));
+    }
+
+    public function test_whatsapp_receipts_require_opt_in_and_delivery_failure_preserves_the_rsvp()
+    {
+        config(['services.rsvp_whatsapp' => [
+            'account_sid' => 'ACtest', 'api_key' => 'SKtest', 'api_secret' => 'test-secret',
+            'messaging_service_sid' => 'MGtest',
+            'attending_content_sid' => 'HXattendEn', 'chinese_attending_content_sid' => 'HXattendZh',
+            'declined_content_sid' => 'HXdeclineEn', 'chinese_declined_content_sid' => null,
+        ]]);
+        $messagesUrl = 'https://api.twilio.com/2010-04-01/Accounts/ACtest/Messages.json';
+        Http::fake([$messagesUrl => Http::sequence()->push(['sid' => 'SMtest'], 201)->push([], 400)->push(['sid' => 'SMdecline'], 201)]);
+        $event = $this->event(['slug' => 'james-and-poh-yee', 'venue_address' => '1 Wedding Lane']);
+        $eventUrl = "/api/public/events/{$event->slug}";
+        $url = "$eventUrl/household-rsvp";
+        $reply = ['name' => 'Shared guest', 'attendance_status' => 'attending', 'confirmed_seats' => 1, 'phone_country' => '65'];
+
+        $this->getJson($eventUrl)->assertJsonPath('offers_whatsapp_receipt', true);
+        $this->postJson($url, $reply + ['contact' => '91234567'])->assertOk();
+        $this->assertDatabaseCount('jobs', 0);
+        $commentToken = $this->postJson($url, $reply + [
+            'contact' => '91234568', 'whatsapp_receipt' => true, 'receipt_language' => 'zh', 'public_wish' => 'See you both!',
+        ])->assertOk()->json('public_wish_token');
+        $this->postJson($url, $reply + ['contact' => '91234569', 'whatsapp_receipt' => true])->assertOk();
+        $this->postJson($url, [
+            'attendance_status' => 'declined', 'contact' => '91234570', 'whatsapp_receipt' => true, 'receipt_language' => 'zh',
+        ] + $reply)->assertOk();
+        Http::assertNothingSent();
+
+        $this->workReceiptQueue();
+
+        Http::assertSentCount(3);
+        Http::assertSent(fn (Request $request) => $request->url() === $messagesUrl
+            && $request['To'] === 'whatsapp:+6591234568'
+            && $request['MessagingServiceSid'] === 'MGtest'
+            && json_decode($request['ContentVariables'], true) === [1 => '2027年9月25日', 2 => '1 Wedding Lane', 3 => $commentToken]
+            && $request['ContentSid'] === 'HXattendZh');
+        Http::assertSent(fn (Request $request) => $request['To'] === 'whatsapp:+6591234570'
+            && $request['ContentSid'] === 'HXdeclineEn'
+            && json_decode($request['ContentVariables'], true) === [1 => 'all']);
+        $this->assertDatabaseHas('rsvps', ['phone' => '6591234569', 'attendance_status' => 'attending']);
+        $this->assertDatabaseCount('failed_jobs', 1);
+        $this->assertDatabaseCount('jobs', 0);
+    }
+
+    public function test_a_household_can_edit_its_public_wish_without_changing_its_link_or_publishing_private_remarks()
+    {
+        $event = $this->event(['slug' => 'james-and-poh-yee']);
+        $guest = $this->invite($event, 'Guest', 2);
+        $url = "/api/public/events/{$event->slug}";
+        $reply = ['attendance_status' => 'attending', 'confirmed_seats' => 2];
+
+        $token = $this->putJson("$url/household-rsvp", $reply + [
+            'public_wish' => 'First version', 'remarks' => 'Private RSVP detail',
+        ], $this->headers($guest))->assertOk()->json('reply.public_wish_token');
+        $this->assertNotEmpty($token);
+        $this->putJson("$url/household-rsvp", $reply + ['public_wish' => 'Revised wish'], $this->headers($guest))
+            ->assertOk()->assertJsonPath('reply.public_wish_token', $token);
+
+        $this->getJson("$url/guestbook?comment=$token")->assertOk()
+            ->assertJsonCount(1, 'messages')->assertJsonPath('featured.message', 'Revised wish')
+            ->assertDontSee('Private RSVP detail');
+        $this->getJson("$url/household-rsvp", $this->headers($guest))->assertOk()
+            ->assertJsonPath('reply.public_wish', 'Revised wish');
+    }
+
+    public function test_admin_controls_garden_access_and_only_avatar_owners_receive_a_pass()
+    {
+        config(['services.garden.key' => 'test-only']);
+        $admin = User::factory()->create(['role' => 'admin']);
+        $fields = ['user_id' => $admin->id, 'event_type' => 'wedding', 'slug' => 'james-and-poh-yee',
+            'title' => 'Wedding', 'status' => 'published', 'event_date' => '2027-09-25'];
+        $event = $this->event($fields);
+        $path = "/admin/events/{$event->id}";
+        $url = "/api/public/events/{$event->slug}";
+        $this->actingAs($admin)->get("$path/edit")->assertOk()->assertSee('Enable avatars and the Wish Garden');
+        $this->getJson("$url/garden-status")->assertJsonPath('avatars_enabled', false);
+        $this->put($path, $fields + ['avatars_enabled' => '1'])->assertRedirect('/admin/events');
+        $this->getJson($url)->assertJsonPath('avatars_enabled', true);
+        $pass = $this->postJson("$url/household-rsvp", ['name' => 'Garden Guest', 'attendance_status' => 'declined',
+            'public_wish' => 'Congratulations!', 'avatar' => ['skin' => 'golden', 'hair' => 'bun',
+                'hair_color' => 'espresso', 'outfit' => 'jade']])->assertOk()->json('garden_pass');
+        [$payload, $signature] = explode('.', $pass);
+        $this->assertSame(hash_hmac('sha256', $payload, 'test-only'), $signature);
+        $this->getJson("$url/guestbook?view=avatars")->assertOk()->assertJsonMissingPath('messages.0.garden_pass');
+        $this->put($path, $fields + ['avatars_enabled' => '0'])->assertRedirect('/admin/events');
+        $this->getJson("$url/garden-status")->assertJsonPath('avatars_enabled', false);
+        $this->getJson("$url/guestbook?view=avatars")->assertForbidden();
+    }
+
+    public function test_shared_and_invited_guests_can_publish_a_wish_with_an_optional_avatar()
+    {
+        $event = $this->event(['slug' => 'wedding-preview', 'avatars_enabled' => true]);
+        $guest = $this->invite($event, 'Invited Guest', 2);
+        $url = "/api/public/events/{$event->slug}";
+        $avatar = ['skin' => 'golden', 'hair' => 'bun', 'hair_color' => 'espresso', 'outfit' => 'jade'];
+        $wish = ['attendance_status' => 'declined', 'public_wish' => 'A wish in the garden', 'avatar' => $avatar];
+
+        $this->postJson("$url/household-rsvp", ['name' => 'Shared Guest', 'attendance_status' => 'declined', 'avatar' => $avatar])
+            ->assertJsonValidationErrors('public_wish');
+        $this->postJson("$url/household-rsvp", ['name' => 'Shared Guest'] + array_replace($wish, [
+            'avatar' => array_replace($avatar, ['outfit' => 'unknown']),
+        ]))->assertJsonValidationErrors('avatar.outfit');
+        $maleAvatar = array_replace($avatar, ['hair' => 'curls_glasses', 'outfit' => 'navy']);
+        $this->postJson("$url/household-rsvp", ['name' => 'Shared Guest', 'avatar' => $maleAvatar] + $wish)
+            ->assertOk()->assertJsonPath('public_wish_avatar', $maleAvatar);
+        $token = $this->putJson("$url/household-rsvp", $wish, $this->headers($guest))
+            ->assertOk()->assertJsonPath('reply.public_wish_avatar', $avatar)->json('reply.public_wish_token');
+
+        $this->getJson("$url/guestbook?view=avatars&comment=$token")->assertOk()
+            ->assertJsonCount(2, 'messages')->assertJsonPath('featured.avatar', $avatar)
+            ->assertJsonPath('messages.1.avatar', $maleAvatar);
+        $this->getJson("$url/guestbook")->assertOk()->assertJsonCount(2, 'messages')
+            ->assertJsonMissingPath('messages.0.avatar');
+        $this->getJson("$url/household-rsvp", $this->headers($guest))->assertOk()
+            ->assertJsonPath('reply.public_wish_avatar', $avatar);
+        $this->putJson("$url/household-rsvp", ['attendance_status' => 'declined', 'public_wish' => 'Revised wish'], $this->headers($guest))
+            ->assertOk()->assertJsonPath('reply.public_wish_avatar', $avatar);
+        $event->update(['avatars_enabled' => false]);
+        $this->getJson("$url/guestbook")->assertJsonPath('avatars_enabled', false)->assertJsonCount(2, 'messages');
+        $this->getJson("$url/guestbook?view=avatars")->assertForbidden();
+        $this->postJson("$url/household-rsvp", ['name' => 'Blocked'] + $wish)->assertStatus(422);
+        $this->putJson("$url/household-rsvp", ['attendance_status' => 'declined', 'public_wish' => 'Text only', 'avatar' => null], $this->headers($guest))
+            ->assertOk()->assertJsonMissingPath('reply.public_wish_avatar');
+        $event->update(['avatars_enabled' => true]);
+        $this->getJson("$url/guestbook?view=avatars&comment=$token")->assertJsonPath('featured.avatar', $avatar);
+        $this->putJson("$url/household-rsvp", array_replace($wish, ['avatar' => null]), $this->headers($guest))
+            ->assertOk()->assertJsonPath('reply.public_wish_token', $token)->assertJsonMissingPath('reply.public_wish_avatar');
+        $this->getJson("$url/guestbook?view=avatars&comment=$token")->assertOk()
+            ->assertJsonCount(1, 'messages')->assertJsonPath('featured', null);
+        $this->getJson("$url/guestbook?comment=$token")->assertOk()->assertJsonPath('featured.message', $wish['public_wish']);
+    }
+
+    private function workReceiptQueue(): void
+    {
+        // The daemon clears resolved facades between jobs.
+        Http::swap(Http::getFacadeRoot());
+        Artisan::call('queue:work', [
+            'connection' => 'database', '--queue' => 'rsvp-receipts', '--stop-when-empty' => true, '--sleep' => 0,
+        ]);
     }
 
     private function event(array $attributes = []): Event

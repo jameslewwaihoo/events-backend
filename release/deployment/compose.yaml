@@ -1,0 +1,73 @@
+name: wedding-invitation
+services:
+  php:
+    image: wedding-invitation-php:local
+    build:
+      context: ./backend
+      dockerfile: ../deployment/Dockerfile
+    restart: unless-stopped
+    env_file: [.env.production, .env.garden]
+    volumes:
+      - ./data:/var/lib/wedding
+      - wedding_storage:/app/backend/storage
+      - ./music-selections:/app/music-selections:ro
+    mem_limit: 384m
+    logging:
+      options:
+        max-size: 10m
+        max-file: "3"
+  rsvp-worker:
+    image: wedding-invitation-php:local
+    pull_policy: never
+    command: ["php", "artisan", "queue:work", "database", "--queue=rsvp-receipts", "--sleep=3", "--timeout=40"]
+    user: www-data
+    restart: unless-stopped
+    stop_grace_period: 45s
+    env_file: .env.production
+    volumes:
+      - ./data:/var/lib/wedding
+      - wedding_storage:/app/backend/storage
+    depends_on:
+      - php
+    mem_limit: 128m
+    logging:
+      options:
+        max-size: 10m
+        max-file: "3"
+  garden:
+    build:
+      context: ./preview
+      dockerfile: ../deployment/Garden.Dockerfile
+    env_file: .env.garden
+    restart: unless-stopped
+    mem_limit: 128m
+    volumes:
+      - ./web/src/pages:/app/web/src/pages:ro
+      - ./web/package.json:/app/web/package.json:ro
+    logging:
+      options:
+        max-size: 5m
+        max-file: "2"
+  web:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deployment/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./backend/public:/app/backend/public:ro
+      - ./web/dist:/srv/invitation:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - php
+    mem_limit: 128m
+    logging:
+      options:
+        max-size: 10m
+        max-file: "3"
+volumes:
+  wedding_storage:
+  caddy_data:
+  caddy_config:

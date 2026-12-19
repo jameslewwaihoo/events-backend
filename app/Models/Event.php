@@ -23,6 +23,7 @@ class Event extends Model
         'venue_map_url',
         'welcome_message',
         'rsvp_deadline',
+        'avatars_enabled',
         'private_rsvp',
         'status',
         'published_at',
@@ -32,6 +33,7 @@ class Event extends Model
     protected $casts = [
         'event_date' => 'date',
         'rsvp_deadline' => 'datetime',
+        'avatars_enabled' => 'boolean',
         'private_rsvp' => 'boolean',
         'published_at' => 'datetime',
         'feature_overrides' => 'array',

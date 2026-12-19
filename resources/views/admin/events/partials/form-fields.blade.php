@@ -56,6 +56,17 @@
     </div>
 </div>
 
+@if ($event->usesWeddingInvitation())
+<div class="form-group">
+    <input type="hidden" name="avatars_enabled" value="0">
+    <label class="mb-0">
+        <input type="checkbox" name="avatars_enabled" value="1" {{ old('avatars_enabled', $event->avatars_enabled) ? 'checked' : '' }}>
+        Enable avatars and the Wish Garden
+    </label>
+    <small class="form-text text-muted">When off, guests can still post and read text wishes. Saved avatars are kept.</small>
+</div>
+@endif
+
 <div class="form-group">
     <input type="hidden" name="private_rsvp" value="0">
     <label class="mb-0">

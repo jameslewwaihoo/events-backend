@@ -24,8 +24,10 @@ Route::get('/', function () {
     return redirect()->route('home');
 });
 
-// Register default Laravel authentication routes
-Auth::routes();
+Auth::routes([
+    'register' => false,
+    'reset' => !in_array(config('mail.default'), ['log', 'array'], true),
+]);
 
 // Dashboard route
 Route::get('/home', [HomeController::class, 'index'])->name('home');

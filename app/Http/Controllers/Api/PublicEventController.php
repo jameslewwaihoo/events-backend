@@ -7,7 +7,9 @@ use App\Models\Event;
 use App\Models\Rsvp;
 use App\Services\InvitationMusic;
 use App\Services\InvitationPhotos;
+use App\Services\RsvpReceipt;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
 
 class PublicEventController extends Controller
@@ -28,6 +30,7 @@ class PublicEventController extends Controller
             'venue_map_url'   => $event->venue_map_url,
             'welcome_message' => $event->welcome_message,
             'rsvp_deadline'   => optional($event->rsvp_deadline)->toDateString(),
+            'avatars_enabled' => (bool) $event->avatars_enabled,
             'private_rsvp'    => (bool) $event->private_rsvp,
             'rsvp_closed'     => $event->private_rsvp ? $event->privateRsvpIsClosed() : $event->isRsvpClosed(),
             'sessions'        => $event->sessions->map(fn ($s) => [
@@ -41,9 +44,12 @@ class PublicEventController extends Controller
 
         if ($event->private_rsvp) {
             $data['shared_rsvp_seat_limit'] = $event->sharedRsvpSeatLimit();
+            $data['offers_whatsapp_receipt'] = RsvpReceipt::offersWhatsapp($event);
         }
 
-        if (InvitationPhotos::supports($event)) {
+        if ($event->usesWeddingInvitation()) {
+            $data['show_wishes_in_navigation'] = DB::table('wedding_wishes')
+                ->where('event_id', $event->id)->offset(5)->limit(1)->exists();
             $data['photos'] = InvitationPhotos::catalog($event);
             $data += InvitationMusic::catalog($event);
 

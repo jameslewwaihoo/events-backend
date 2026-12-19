@@ -15,6 +15,9 @@ class GuestController extends Controller
     {
         $this->authorize('manageGuests', $event);
 
+        $webUrl = rtrim((string) config('services.invitation.web_url'), '/');
+        $invitationPath = $event->slug === 'james-and-poh-yee' ? '/' : '/e/'.rawurlencode($event->slug);
+
         $guests = $event->guests()
             ->with('householdReply')
             ->when($event->private_rsvp, fn ($query) => $query->latest('id'), fn ($query) => $query->orderBy('name'))
@@ -24,7 +27,7 @@ class GuestController extends Controller
         return response()->view('purchaser.guests.index', [
             'event' => $event,
             'guests' => $guests,
-            'invitationWebUrl' => rtrim((string) config('services.invitation.web_url'), '/'),
+            'invitationUrl' => $webUrl === '' ? '' : $webUrl.$invitationPath,
         ])->header('Cache-Control', 'no-store, private');
     }
 

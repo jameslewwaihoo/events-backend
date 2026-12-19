@@ -37,6 +37,11 @@ Route::namespace('Api')
             ->middleware('throttle:30,1');
         Route::get('/events/{event:slug}/rsvp', 'PublicEventController@getRsvp');
 
+        Route::get('/events/{event}/garden-status', 'WeddingGuestbookController@status');
+        Route::get('/events/{event}/guestbook', 'WeddingGuestbookController@index');
+        Route::post('/events/{event}/guestbook', 'WeddingGuestbookController@store')
+            ->middleware('throttle:6,1,wedding-guestbook');
+
         Route::get('/events/{event}/household-rsvp', 'HouseholdRsvpController@show');
         Route::post('/events/{event}/household-rsvp', 'HouseholdRsvpController@submitShared')
             ->middleware('throttle:10,1,shared-rsvp');

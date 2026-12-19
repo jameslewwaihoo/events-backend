@@ -1,0 +1,75 @@
+{
+    default_sni 152.42.189.10
+}
+
+(wedding_routes) {
+    encode zstd gzip
+    header X-Content-Type-Options nosniff
+    header Referrer-Policy strict-origin-when-cross-origin
+    header X-Frame-Options DENY
+    header Content-Security-Policy "frame-ancestors 'none'"
+
+    @registration path /register /register/*
+    handle @registration {
+        respond 404
+    }
+
+    handle /e/* {
+        root * /srv/invitation
+        @wedding path /e/james-and-poh-yee /e/james-and-poh-yee/
+        route {
+            rewrite @wedding /wedding.html
+            rewrite /e/* /index.html
+            file_server
+        }
+    }
+    @frontend path /assets/index-* /assets/main-* /assets/*-*.js /assets/*-*.css /assets/*-*.jpg /assets/*-*.png /assets/*-*.webp /images/*
+    handle @frontend {
+        root * /srv/invitation
+        file_server
+    }
+    handle {
+        root * /app/backend/public
+        php_fastcgi php:9000
+        file_server
+    }
+}
+
+152.42.189.10 {
+    tls {
+        issuer acme {
+            dir https://acme-v02.api.letsencrypt.org/directory
+            profile shortlived
+        }
+    }
+    redir / /e/james-and-poh-yee 302
+    import wedding_routes
+}
+
+whywedo.life {
+    header Strict-Transport-Security "max-age=86400"
+
+    handle /garden {
+        reverse_proxy garden:4179
+    }
+
+    @legacyInvitation path /e/james-and-poh-yee /e/james-and-poh-yee/
+    redir @legacyInvitation /{?query} 302
+
+    handle / {
+        root * /srv/invitation
+        rewrite * /wedding.html
+        file_server
+    }
+
+    import wedding_routes
+}
+
+# Internal only. No host port published.
+:8081 {
+    handle /api/public/events/james-and-poh-yee/garden-status {
+        root * /app/backend/public
+        php_fastcgi php:9000
+    }
+    respond 404
+}

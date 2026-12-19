@@ -121,6 +121,7 @@ class EventController extends Controller
             'venue_map_url' => ['nullable', 'url', 'max:255'],
             'welcome_message' => ['nullable', 'string'],
             'rsvp_deadline' => ['nullable', 'date'],
+            'avatars_enabled' => ['sometimes', 'boolean'],
             'private_rsvp' => ['sometimes', 'boolean'],
             'status' => ['required', Rule::in(['draft', 'published'])],
         ]);

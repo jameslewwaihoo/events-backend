@@ -30,9 +30,9 @@
                 @if ($event->private_rsvp)
                     <div class="card-body">
                         @include('admin.events.partials.errors')
-                        @if ($invitationWebUrl && $event->status === 'published')
+                        @if ($invitationUrl && $event->status === 'published')
                             <button type="button" class="btn btn-sm btn-outline-primary mb-3"
-                                data-invitation-url="{{ $invitationWebUrl.'/e/'.rawurlencode($event->slug) }}">Copy shared RSVP link</button>
+                                data-invitation-url="{{ $invitationUrl }}">Copy shared RSVP link</button>
                         @endif
                         <p>Send the shared link directly to your guests. Their responses appear under RSVPs.</p>
                         <form method="POST" action="{{ route('purchaser.guests.store', $event->id) }}">
@@ -60,7 +60,7 @@
                                 </div>
                             </div>
                         </form>
-                        @if (!$invitationWebUrl)
+                        @if (!$invitationUrl)
                             <p class="mb-0 text-muted">Set INVITATION_WEB_URL to enable guest links.</p>
                         @elseif ($event->status !== 'published')
                             <p class="mb-0 text-muted">Publish the event before sharing guest links.</p>
